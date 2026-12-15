@@ -1176,55 +1176,47 @@ ${cleanText}`;
             calories: { type: 'NUMBER' },
             protein: { type: 'NUMBER' },
             carbs: { type: 'NUMBER' },
-            fat: { type: 'NUMBER' },
-            allergens: { type: 'ARRAY', items: { type: 'STRING' } },
-            tags: { type: 'ARRAY', items: { type: 'STRING' } }
+            fat: { type: 'NUMBER' }
           },
-          required: ['name', 'meal', 'servingSize', 'calories', 'protein', 'carbs', 'fat']
+          required: ['name', 'meal', 'calories', 'protein', 'carbs', 'fat']
         }
       }
     }
   };
 
-  const text = await callGemini(payload);
-  const arr = JSON.parse(text);
+  const rawResp = await callGemini(payload);
+  const arr = JSON.parse(rawResp);
   if (!Array.isArray(arr)) return [];
 
-  const seen = new Set();
-  const dishes = [];
-  arr.forEach((item, idx) => {
-    const name = String(item.name || '').trim();
-    if (!name) return;
-    const meal = normalizeMealName(item.meal);
-    const key = `${meal}::${name.toLowerCase()}`;
-    if (seen.has(key)) return;
-    seen.add(key);
-
-    dishes.push({
-      id: `ai-${meal.toLowerCase()}-${idx}-${name.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 20)}`,
-      name,
-      meal,
-      station: String(item.station || 'Huffman Station').trim(),
-      servingSize: String(item.servingSize || '1 serving').trim(),
-      calories: Math.round(parseNum(item.calories)),
-      protein: Math.round(parseNum(item.protein) * 10) / 10,
-      carbs: Math.round(parseNum(item.carbs) * 10) / 10,
-      fat: Math.round(parseNum(item.fat) * 10) / 10,
-      fiber: 0,
-      sugar: 0,
-      sodium: 0,
-      allergens: Array.isArray(item.allergens) ? item.allergens.filter(Boolean) : [],
-      tags: Array.isArray(item.tags) ? item.tags.filter(Boolean) : [],
-      ingredients: 'Estimated from pasted menu text.',
-      isEstimated: true
+  return arr
+    .filter((x) => x && x.name && Number(x.calories) > 0)
+    .map((x, i) => {
+      const meal = normalizeMealName(x.meal);
+      const name = String(x.name).trim();
+      const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 24);
+      return {
+        id: `ai-${meal.toLowerCase()}-${i}-${slug}`,
+        name,
+        meal,
+        station: String(x.station || 'Huffman Station').trim(),
+        servingSize: String(x.servingSize || '1 serving').trim(),
+        calories: Math.round(Number(x.calories) || 0),
+        protein: Math.round((Number(x.protein) || 0) * 10) / 10,
+        carbs: Math.round((Number(x.carbs) || 0) * 10) / 10,
+        fat: Math.round((Number(x.fat) || 0) * 10) / 10,
+        fiber: 0,
+        sugar: 0,
+        sodium: 0,
+        allergens: [],
+        tags: [],
+        ingredients: 'Estimated from pasted menu text.',
+        isEstimated: true
+      };
     });
-  });
-
-  return dishes;
 }
 
 // ============================================================================
-// 5. FILTERING, FAST LOCAL OPTIMIZER (<10ms) & AI MEAL PLANNER
+// 5. FILTERING, CULINARY PAIRING ENGINE & AI CHEF MEAL PLANNER
 // ============================================================================
 
 function filterMenuForGoals(menu, goals) {
@@ -1254,142 +1246,613 @@ function filterMenuForGoals(menu, goals) {
   });
 }
 
-function buildLocalPlan(filteredMenu, goals, existingPlan = null, randomize = false) {
-  const included = goals.includedMeals?.length ? goals.includedMeals : ['Breakfast', 'Lunch', 'Dinner'];
-  const menuMap = new Map(filteredMenu.map((d) => [d.id, d]));
+// Classifies any Huffman dish (starter or live-scraped) by plate role & flavor profile
+function classifyDishCulinary(dish) {
+  const text = `${dish.name || ''} ${dish.station || ''}`.toLowerCase();
+  const meal = dish.meal || 'Lunch';
+  const cal = dish.calories || 0;
+  const pro = dish.protein || 0;
 
-  const scorePlan = (candidatePlan) => {
-    let cal = 0;
-    let pro = 0;
-    let carb = 0;
-    let fat = 0;
-    for (const meal of included) {
-      for (const entry of candidatePlan[meal] || []) {
-        const d = menuMap.get(entry.itemId);
-        if (!d) continue;
-        cal += d.calories * entry.servings;
-        pro += d.protein * entry.servings;
-        carb += d.carbs * entry.servings;
-        fat += d.fat * entry.servings;
-      }
-    }
-    return (
-      Math.abs(cal - goals.calories) * 1.2 +
-      Math.abs(pro - goals.protein) * 5.0 +
-      Math.abs(carb - goals.carbs) * 1.0 +
-      Math.abs(fat - goals.fat) * 2.0
-    );
-  };
+  // 1) Detect bare condiments / dressings / sauces / tiny toppings so they aren't picked as meal items
+  const condimentRegex =
+    /\b(dressing|vinaigrette|ketchup|mustard|mayo|mayonnaise|syrup|butter pat|whipped butter|margarine|sour cream|salsa|pico|jam|jelly|marmalade|cream cheese|croutons|hot sauce|soy sauce|bbq sauce|tartar|ranch|blue cheese dressing|thousand island|balsamic glaze|olive oil|vinegar|relish|pickle spear|lemon wedge|shredded cheddar|bacon bits|sunflower seeds|raisins|chocolate chips|sprinkles|whipped cream)\b/;
+  const isCondiment =
+    condimentRegex.test(text) &&
+    pro < 6 &&
+    cal <= 150 &&
+    !/\b(chicken|salmon|turkey|beef|tofu|pasta|salad|wrap|burger|pizza|bowl|soup|sandwich)\b/.test(text);
 
-  const makeCandidate = (shuffle) => {
-    const plan = { Breakfast: [], Lunch: [], Dinner: [] };
-    const weights = getMealWeights(included);
+  // 2) Detect culinary flavor/cuisine family
+  let cuisine = 'neutral';
+  if (
+    /\b(pasta|penne|spaghetti|fettuccine|rigatoni|ziti|marinara|alfredo|meatball|pizza|parmesan|mozzarella|lasagna|ravioli|pesto|focaccia|risotto|italian|caesar|gnocchi|stromboli|calzone|garlic bread)\b/.test(
+      text
+    )
+  ) {
+    cuisine = 'italian';
+  } else if (
+    /\b(stir fry|stir-fry|teriyaki|sesame|ginger|tofu|edamame|jasmine|fried rice|lo mein|chow mein|ramen|udon|dumpling|potsticker|pad thai|curry|tikka|masala|naan|katsu|bulgogi|hibachi|kimchi|miso|orange chicken|general tso|kung pao|thai|asian|pho|baos?|gyoza|spring roll|egg roll)\b/.test(
+      text
+    )
+  ) {
+    cuisine = 'asian';
+  } else if (
+    /\b(taco|burrito|quesadilla|fajita|enchilada|southwest|black bean|cilantro|lime|guacamole|queso|nacho|fiesta|chipotle|carnitas|barbacoa|chorizo|spanish rice|mexican|elote|tamale|tostada|empanada)\b/.test(
+      text
+    )
+  ) {
+    cuisine = 'mexican';
+  } else if (
+    /\b(wrap|sandwich|panini|sub|hoagie|club|deli|hummus|pita|soup|chowder|bisque|chili|grilled cheese|melt|blt|tuna salad|chicken salad|bagel sandwich|gyro|falafel|mediterranean)\b/.test(
+      text
+    )
+  ) {
+    cuisine = 'deli';
+  } else if (
+    meal === 'Breakfast' &&
+    /\b(smoothie|yogurt|parfait|granola|oatmeal|oats|pancake|waffle|french toast|berry|berries|peach|banana|cinnamon|honey|cottage cheese|cereal|muffin|danish|scone|fruit)\b/.test(
+      text
+    )
+  ) {
+    cuisine = 'breakfast_sweet';
+  } else if (
+    meal === 'Breakfast' &&
+    /\b(egg|omelet|omelette|frittata|sausage|bacon|ham|hash ?brown|breakfast potato|biscuit|gravy|breakfast burrito|breakfast sandwich|toast|english muffin|bagel|tater)\b/.test(
+      text
+    )
+  ) {
+    cuisine = 'breakfast_savory';
+  } else if (
+    /\b(grill|grilled|flame|burger|steak|salmon|baked|roasted|herb|chicken|pork|brisket|bbq|wing|tender|meatloaf|pot roast|cod|tilapia|shrimp|sweet potato|mashed|mac and cheese|cornbread)\b/.test(
+      text
+    )
+  ) {
+    cuisine = 'grill';
+  }
 
-    for (const meal of included) {
-      const weight = weights[meal] || 1 / included.length;
-      const calPerMeal = goals.calories * weight;
-      const proPerMeal = goals.protein * weight;
-      const locked = (existingPlan?.[meal] || []).filter((e) => e.locked && menuMap.has(e.itemId));
-      const chosen = locked.map((e) => ({ ...e }));
-      let mealCal = chosen.reduce((s, e) => s + (menuMap.get(e.itemId)?.calories || 0) * e.servings, 0);
-      let mealPro = chosen.reduce((s, e) => s + (menuMap.get(e.itemId)?.protein || 0) * e.servings, 0);
-
-      let pool = filteredMenu.filter((d) => d.meal === meal && d.calories > 0);
-      if (pool.length === 0) pool = filteredMenu.filter((d) => d.calories > 0);
-
-      const usedIds = new Set(chosen.map((c) => c.itemId));
-      let candidates = pool.filter((d) => !usedIds.has(d.id));
-      if (shuffle) {
-        candidates = [...candidates].sort(() => Math.random() - 0.5);
-      }
-
-      const proteinPool = [...candidates].sort(
-        (a, b) => b.protein / Math.max(b.calories, 1) - a.protein / Math.max(a.calories, 1)
-      );
-      const anchorSlice = shuffle ? proteinPool.slice(0, 6).sort(() => Math.random() - 0.5) : proteinPool.slice(0, 4);
-
-      for (const dish of anchorSlice) {
-        if (mealPro >= proPerMeal * 0.9 || mealCal >= calPerMeal * 0.85) break;
-        if (mealCal + dish.calories <= calPerMeal * 1.15) {
-          const mult =
-            dish.protein >= 10 &&
-            mealPro + dish.protein * 1.5 <= proPerMeal * 1.15 &&
-            mealCal + dish.calories * 1.5 <= calPerMeal * 1.05
-              ? 1.5
-              : 1;
-          chosen.push({ itemId: dish.id, servings: mult, locked: false });
-          usedIds.add(dish.id);
-          mealCal += dish.calories * mult;
-          mealPro += dish.protein * mult;
-        }
-      }
-
-      const sides = candidates.filter((d) => !usedIds.has(d.id));
-      for (const dish of sides) {
-        if (mealCal >= calPerMeal * 0.92) break;
-        if (mealCal + dish.calories <= calPerMeal * 1.12) {
-          chosen.push({ itemId: dish.id, servings: 1, locked: false });
-          usedIds.add(dish.id);
-          mealCal += dish.calories;
-          mealPro += dish.protein;
-        }
-      }
-
-      plan[meal] = chosen;
-    }
-    return plan;
-  };
-
-  let bestPlan = makeCandidate(randomize);
-  let bestScore = scorePlan(bestPlan);
-
-  const iterations = randomize ? 25 : 40;
-  for (let i = 0; i < iterations; i++) {
-    const candidate = makeCandidate(true);
-    const sc = scorePlan(candidate);
-    if (sc < bestScore) {
-      bestScore = sc;
-      bestPlan = candidate;
-    }
+  // 3) Detect plate role
+  let role = 'side';
+  if (isCondiment) {
+    role = 'condiment';
+  } else if (/\b(smoothie|milk|juice|coffee|latte|tea|lemonade|punch|cider|hot chocolate)\b/.test(text)) {
+    role = 'drink';
+  } else if (/\b(cookie|brownie|cake|cupcake|pie|ice cream|gelato|sorbet|donut|doughnut|pastry|cobbler|pudding|churro|cheesecake|blondie|bar)\b/.test(text) && !/\b(protein bar|salad bar)\b/.test(text)) {
+    role = 'dessert';
+  } else if (/\b(soup|chili|chowder|bisque|stew)\b/.test(text)) {
+    role = 'soup';
+  } else if (/\b(fruit|berries|melon|cantaloupe|honeydew|pineapple|grapes|apple|banana|orange|strawberr|blueberr|peach|pear|watermelon)\b/.test(text) && !/\b(smoothie|yogurt|pancake|waffle|muffin|pie|cobbler)\b/.test(text)) {
+    role = 'fruit';
+  } else if (
+    /\b(salad|greens|spring mix|coleslaw|slaw|cucumber salad|spinach salad)\b/.test(text) &&
+    pro < 18 &&
+    !/\b(chicken|turkey|salmon|tuna|steak|shrimp|tofu|egg)\b/.test(text)
+  ) {
+    role = 'salad';
+  } else if (
+    /\b(broccoli|green beans|carrot|asparagus|zucchini|cauliflower|brussels|peas|corn|squash|spinach|kale|bok choy|edamame|veggie|vegetable|roasted veg|steamed veg|peppers|mushrooms|ratatouille)\b/.test(
+      text
+    ) &&
+    !/\b(stir fry|stir-fry|burger|pizza|pasta|wrap|curry|soup|quinoa|tofu|beef|chicken)\b/.test(text)
+  ) {
+    role = 'veggie';
+  } else if (
+    /\b(rice|sweet potato|potatoes|potato|mashed|fries|tots|quinoa|couscous|toast|bread|roll|bun|biscuit|bagel|pita|hummus|naan|tortilla|oatmeal|oats|granola|cereal|mac and cheese|pasta|penne|spaghetti|noodles|lo mein|pancake|waffle|french toast)\b/.test(
+      text
+    ) &&
+    !/\b(chicken|beef|steak|salmon|turkey|pork|tofu|shrimp|meatball|burger|wrap|sandwich|stir fry|curry|black bean quinoa|lentil)\b/.test(
+      text
+    )
+  ) {
+    // Oatmeal or Pasta Marinara can act as a main for vegans/vegetarians if needed, but primarily carb_side
+    role = 'carb_side';
+  } else if (
+    /\b(chicken|salmon|fish|cod|tilapia|tuna|shrimp|beef|steak|turkey|pork|ham|burger|wrap|sandwich|panini|sub|taco|burrito|quesadilla|fajita|enchilada|stir fry|stir-fry|curry|tofu|tempeh|meatball|pizza|lasagna|ravioli|egg|omelet|frittata|sausage|bacon|yogurt|cottage cheese|quinoa bowl|grain bowl|power bowl|lentil|chickpea|falafel|gyro|kabob|wing|tender|brisket|meatloaf)\b/.test(
+      text
+    ) ||
+    pro >= 14
+  ) {
+    role = 'protein_main';
   }
 
   return {
-    plan: bestPlan,
-    coachTip: `Built a balanced ${included.join(', ')} plan targeting ${goals.calories} kcal and ${goals.protein}g protein. Lock favorites or tap Swap on any dish to customize!`
+    role,
+    cuisine,
+    isCondiment,
+    station: (dish.station || '').toLowerCase(),
+    proteinDensity: pro / Math.max(cal, 1)
   };
 }
 
-async function generateAIPlan(filteredMenu, goals, existingPlan = null) {
+// Scores how appetizingly two dishes work together on the same Huffman tray (higher = better)
+function getPairingScore(anchor, candidate, meal) {
+  const a = classifyDishCulinary(anchor);
+  const b = classifyDishCulinary(candidate);
+
+  if (b.isCondiment) return -100;
+  if (b.role === 'dessert') return -30;
+
+  let score = 0;
+
+  // Same dining station is almost always designed by Huffman chefs to go together
+  if (a.station && b.station && a.station === b.station) {
+    score += 18;
+  }
+
+  // BREAKFAST PAIRING LOGIC: keep Savory Grill Plates vs. Sweet Parfait/Oats Bowls cohesive
+  if (meal === 'Breakfast') {
+    if (a.cuisine === b.cuisine && a.cuisine !== 'neutral') score += 28;
+    if (b.role === 'fruit') score += 16; // Fresh fruit goes well with both sweet & savory breakfast
+
+    // Penalize clashing sweet + savory mashups (e.g., Granola + Turkey Sausage, Smoothie + Potatoes)
+    const aSweet = a.cuisine === 'breakfast_sweet';
+    const bSweet = b.cuisine === 'breakfast_sweet';
+    const aSavory = a.cuisine === 'breakfast_savory';
+    const bSavory = b.cuisine === 'breakfast_savory';
+    if ((aSweet && bSavory) || (aSavory && bSweet)) {
+      // Allow toast or cottage cheese lightly, strongly penalize heavy clashes
+      const mildBridge = /\b(toast|bagel|english muffin|cottage cheese|yogurt)\b/i.test(
+        `${anchor.name} ${candidate.name}`
+      );
+      score -= mildBridge ? 6 : 26;
+    }
+
+    // Avoid double liquids (e.g., two different smoothies in one breakfast)
+    if (a.role === 'drink' && b.role === 'drink') score -= 40;
+    // Avoid doubling eggs + egg whites unless needed, prefer pairing eggs with meat/carb/fruit
+    if (/egg/i.test(anchor.name) && /egg/i.test(candidate.name)) score -= 18;
+    // Granola loves yogurt or cottage cheese
+    if (/granola/i.test(candidate.name) && /yogurt|cottage|oatmeal/i.test(anchor.name)) score += 24;
+    if (/yogurt|cottage/i.test(candidate.name) && /granola|oatmeal|fruit|smoothie/i.test(anchor.name)) score += 20;
+    return score;
+  }
+
+  // LUNCH & DINNER PAIRING LOGIC
+  // Strongly avoid stacking two competing heavy entrees (e.g., Salmon + Beef Stir Fry, Pizza + Chicken Caesar)
+  const isProteinSideOk =
+    (/\b(pasta|penne|spaghetti|marinara)\b/i.test(anchor.name) && /\b(meatball|chicken|shrimp|sausage)\b/i.test(candidate.name)) ||
+    (/\b(meatball)\b/i.test(anchor.name) && /\b(pasta|penne|spaghetti|marinara)\b/i.test(candidate.name));
+
+  if (a.role === 'protein_main' && b.role === 'protein_main' && !isProteinSideOk) {
+    score -= 34;
+  }
+
+  // Classic cuisine affinities
+  if (a.cuisine === b.cuisine && a.cuisine !== 'neutral') {
+    score += 28;
+  }
+
+  // Specific delicious cross-cuisine / neutral bridges
+  const aName = anchor.name.toLowerCase();
+  const bName = candidate.name.toLowerCase();
+
+  // Stir-fry / Curry loves Rice & Edamame & Broccoli
+  if (/\b(stir fry|stir-fry|curry|teriyaki|tofu)\b/.test(aName)) {
+    if (/\b(rice|noodle|edamame|broccoli|green beans|bok choy)\b/.test(bName)) score += 28;
+    if (/\b(pasta|pizza|burger|wrap|soup|hummus|pita|sweet potato)\b/.test(bName)) score -= 24;
+  }
+
+  // Pasta Marinara <-> Turkey Meatballs / Grilled Chicken / Salad / Green Beans
+  if (/\b(pasta|penne|marinara|meatball|pizza)\b/.test(aName)) {
+    if (/\b(meatball|pasta|marinara|salad|greens|broccoli|green beans|caesar)\b/.test(bName)) score += 26;
+    if (/\b(rice|quinoa|curry|stir fry|edamame|hummus|pita|sweet potato)\b/.test(bName)) score -= 22;
+  }
+
+  // Deli Wrap / Sandwich / Burger loves Soup, Salad, Fruit, Hummus, Sweet Potatoes (NOT Pasta or Rice!)
+  if (/\b(wrap|sandwich|panini|burger)\b/.test(aName)) {
+    if (/\b(soup|salad|greens|fruit|hummus|sweet potato|fries|broccoli|edamame)\b/.test(bName)) score += 22;
+    if (/\b(pasta|marinara|rice|stir fry|curry|pizza)\b/.test(bName)) score -= 26;
+  }
+
+  // Grilled Chicken / Baked Salmon loves Sweet Potatoes, Rice, Quinoa, Broccoli, Green Beans, Salad
+  if (/\b(chicken breast|salmon|steak|fish|pork)\b/.test(aName)) {
+    if (/\b(sweet potato|rice|quinoa|broccoli|green beans|salad|greens|potato|pasta)\b/.test(bName)) score += 24;
+    if (/\b(pizza|burger|wrap|soup)\b/.test(bName)) score -= 18;
+  }
+
+  // Universal clean sides (greens, veggies) almost always improve a plate
+  if (b.role === 'veggie' || b.role === 'salad') score += 12;
+  if (b.role === 'soup' && (a.cuisine === 'deli' || a.cuisine === 'italian' || /salad|wrap|sandwich|pizza/i.test(aName))) {
+    score += 18;
+  }
+
+  // Penalize clashing strong cuisines
+  const clashingPairs = [
+    ['italian', 'asian'],
+    ['italian', 'mexican'],
+    ['asian', 'mexican'],
+    ['asian', 'deli']
+  ];
+  for (const [c1, c2] of clashingPairs) {
+    if ((a.cuisine === c1 && b.cuisine === c2) || (a.cuisine === c2 && b.cuisine === c1)) {
+      score -= 28;
+    }
+  }
+
+  return score;
+}
+
+// Generates a friendly, appetizing plate name & pairing note for any meal
+function describeMealPlate(entries, menuMap, meal) {
+  const dishes = entries.map((e) => menuMap.get(e.itemId)).filter(Boolean);
+  if (dishes.length === 0) {
+    return { title: `${meal} Plate`, reason: 'Add dishes or regenerate to build a balanced plate.' };
+  }
+
+  const infos = dishes.map((d) => ({ dish: d, ...classifyDishCulinary(d) }));
+  const namesLower = dishes.map((d) => d.name.toLowerCase()).join(' ');
+
+  if (meal === 'Breakfast') {
+    const sweetCount = infos.filter((x) => x.cuisine === 'breakfast_sweet').length;
+    const savoryCount = infos.filter((x) => x.cuisine === 'breakfast_savory').length;
+    if (savoryCount > sweetCount) {
+      return {
+        title: 'Savory Breakfast Grill Plate',
+        reason: 'Paired warm savory grill protein with complementary breakfast carbs for steady morning energy.'
+      };
+    }
+    if (sweetCount > savoryCount) {
+      return {
+        title: 'Yogurt, Oats & Fruit Morning Bowl',
+        reason: 'Combined light breakfast-bar favorites that pair naturally without clashing savory flavors.'
+      };
+    }
+    return {
+      title: 'Balanced Huffman Breakfast',
+      reason: 'Matched lean morning protein with clean energy carbs and fresh fruit.'
+    };
+  }
+
+  if (/\b(stir fry|stir-fry|curry|teriyaki|tofu)\b/.test(namesLower)) {
+    return {
+      title: 'Global Kitchen Bowl',
+      reason: 'Paired bold Asian-inspired flavors with a clean grain base and crisp greens.'
+    };
+  }
+  if (/\b(pasta|penne|marinara|meatball|pizza)\b/.test(namesLower)) {
+    return {
+      title: 'Pasta & Hearth Italian Plate',
+      reason: 'Matched Italian hearth classics with lean protein and fresh greens to balance macros.'
+    };
+  }
+  if (/\b(wrap|sandwich|panini|burger|hummus|pita)\b/.test(namesLower)) {
+    return {
+      title: 'Huffman Deli & Grill Combo',
+      reason: 'Paired a handheld main with light deli/salad-bar sides that fit together on one tray.'
+    };
+  }
+  if (/\b(taco|burrito|quesadilla|black bean|quinoa|southwest)\b/.test(namesLower)) {
+    return {
+      title: 'Southwest Harvest Bowl',
+      reason: 'Built around Southwest spices, plant fiber, and complementary sides.'
+    };
+  }
+  if (/\b(salmon)\b/.test(namesLower)) {
+    return {
+      title: 'Chef’s Baked Salmon Plate',
+      reason: 'Paired omega-rich baked salmon with roasted/steamed sides from the Harvest Table.'
+    };
+  }
+  if (/\b(chicken)\b/.test(namesLower)) {
+    return {
+      title: 'Flame Grill Chicken Plate',
+      reason: 'Anchored with lean grilled chicken, matched with a clean starch and green veggie.'
+    };
+  }
+
+  return {
+    title: `Balanced ${meal} Tray`,
+    reason: 'Cohesive main, complementary carb side, and fresh produce tuned to your macro targets.'
+  };
+}
+
+function buildLocalPlan(filteredMenu, goals, existingPlan = null, randomize = false, singleMealOnly = null) {
+  const included = goals.includedMeals?.length ? goals.includedMeals : ['Breakfast', 'Lunch', 'Dinner'];
+  const targetMeals = singleMealOnly ? [singleMealOnly] : included;
+  const menuMap = new Map(filteredMenu.map((d) => [d.id, d]));
+  const weights = getMealWeights(included);
+
+  // Preserve existing meals when regenerating only one meal
+  const finalPlan = {
+    Breakfast: [...(existingPlan?.Breakfast || [])],
+    Lunch: [...(existingPlan?.Lunch || [])],
+    Dinner: [...(existingPlan?.Dinner || [])]
+  };
+  for (const m of ['Breakfast', 'Lunch', 'Dinner']) {
+    if (!included.includes(m)) finalPlan[m] = [];
+  }
+
+  const buildCohesiveMeal = (meal) => {
+    const weight = weights[meal] || 1 / included.length;
+    const targetCal = goals.calories * weight;
+    const targetPro = goals.protein * weight;
+    const targetCarb = goals.carbs * weight;
+    const targetFat = goals.fat * weight;
+
+    const locked = (existingPlan?.[meal] || []).filter((e) => e.locked && menuMap.has(e.itemId));
+    const prevIds = new Set((existingPlan?.[meal] || []).map((e) => e.itemId));
+
+    // Pool for this meal, excluding bare condiments/dressings/desserts
+    let pool = filteredMenu.filter((d) => {
+      if (d.meal !== meal || d.calories <= 0) return false;
+      const info = classifyDishCulinary(d);
+      return !info.isCondiment && info.role !== 'dessert';
+    });
+    if (pool.length === 0) {
+      pool = filteredMenu.filter((d) => d.meal === meal && d.calories > 0);
+    }
+    if (pool.length === 0) {
+      pool = filteredMenu.filter((d) => d.calories > 0 && !classifyDishCulinary(d).isCondiment);
+    }
+    if (pool.length === 0) return locked;
+
+    // Identify valid anchor dishes for this meal
+    const classifiedPool = pool.map((d) => ({ dish: d, info: classifyDishCulinary(d) }));
+    let anchors = classifiedPool.filter((x) => {
+      if (meal === 'Breakfast') {
+        return x.info.role === 'protein_main' || /oatmeal|yogurt|cottage|egg|sausage/i.test(x.dish.name);
+      }
+      return x.info.role === 'protein_main' || x.dish.protein >= 12;
+    });
+    if (anchors.length === 0) {
+      anchors = [...classifiedPool].sort((a, b) => b.dish.protein - a.dish.protein).slice(0, 6);
+    }
+
+    // If user clicked shuffle / New Pairing, prefer anchors that weren't just used
+    if (randomize && locked.length === 0) {
+      const freshAnchors = anchors.filter((a) => !prevIds.has(a.dish.id));
+      if (freshAnchors.length > 0) anchors = freshAnchors;
+    }
+
+    const evaluateCandidateMeal = (entries, culinaryBonus) => {
+      let cal = 0;
+      let pro = 0;
+      let carb = 0;
+      let fat = 0;
+      for (const e of entries) {
+        const d = menuMap.get(e.itemId);
+        if (!d) continue;
+        cal += d.calories * e.servings;
+        pro += d.protein * e.servings;
+        carb += d.carbs * e.servings;
+        fat += d.fat * e.servings;
+      }
+      const macroError =
+        Math.abs(cal - targetCal) * 1.15 +
+        Math.abs(pro - targetPro) * 5.2 +
+        Math.abs(carb - targetCarb) * 0.9 +
+        Math.abs(fat - targetFat) * 1.8;
+
+      // Penalize bloated trays (>4 items) or ultra-sparse trays (1 tiny item)
+      const sizePenalty = entries.length > 4 ? (entries.length - 4) * 90 : 0;
+      // Subtract culinary harmony bonus (higher harmony = lower total cost)
+      return macroError + sizePenalty - culinaryBonus * 3.5;
+    };
+
+    // Build candidate trays anchored around each viable main dish
+    const anchorChoices =
+      locked.length > 0
+        ? [{ dish: menuMap.get(locked[0].itemId), info: classifyDishCulinary(menuMap.get(locked[0].itemId)) }]
+        : anchors.slice(0, 12);
+
+    let bestEntries = locked.map((e) => ({ ...e }));
+    let bestCost = Infinity;
+
+    for (const anchorWrap of anchorChoices) {
+      const anchor = anchorWrap.dish;
+      if (!anchor) continue;
+
+      // Try 2 variations per anchor for diversity
+      const variations = randomize ? 2 : 1;
+      for (let v = 0; v < variations; v++) {
+        const entries = locked.map((e) => ({ ...e }));
+        const usedIds = new Set(entries.map((e) => e.itemId));
+        let culinaryScore = 15;
+
+        if (!usedIds.has(anchor.id)) {
+          entries.push({ itemId: anchor.id, servings: 1, locked: false });
+          usedIds.add(anchor.id);
+        }
+
+        // Rank remaining pool strictly by pairing compatibility with this anchor
+        const remaining = classifiedPool
+          .filter((x) => !usedIds.has(x.dish.id))
+          .map((x) => ({
+            ...x,
+            pairScore: getPairingScore(anchor, x.dish, meal) + (v > 0 ? Math.random() * 10 - 5 : 0)
+          }))
+          .filter((x) => x.pairScore >= -4)
+          .sort((a, b) => b.pairScore - a.pairScore);
+
+        const currentTotals = () =>
+          entries.reduce(
+            (acc, e) => {
+              const d = menuMap.get(e.itemId);
+              if (!d) return acc;
+              return {
+                cal: acc.cal + d.calories * e.servings,
+                pro: acc.pro + d.protein * e.servings,
+                carb: acc.carb + d.carbs * e.servings
+              };
+            },
+            { cal: 0, pro: 0, carb: 0 }
+          );
+
+        const hasRole = (roles) =>
+          entries.some((e) => {
+            const d = menuMap.get(e.itemId);
+            return d && roles.includes(classifyDishCulinary(d).role);
+          });
+
+        // Step A: If anchor was a carb_side (locked by user), add a well-paired protein_main first
+        if (!hasRole(['protein_main'])) {
+          const bestProt = remaining.find((x) => x.info.role === 'protein_main' && x.pairScore >= 0);
+          if (bestProt) {
+            entries.push({ itemId: bestProt.dish.id, servings: 1, locked: false });
+            usedIds.add(bestProt.dish.id);
+            culinaryScore += bestProt.pairScore;
+          }
+        }
+
+        // Step B: Add 1 complementary carb / starch (or second matching breakfast item)
+        let cur = currentTotals();
+        if (cur.cal < targetCal * 0.85) {
+          const carbPick = remaining.find(
+            (x) =>
+              !usedIds.has(x.dish.id) &&
+              (x.info.role === 'carb_side' ||
+                (meal === 'Breakfast' && (x.info.role === 'protein_main' || x.info.role === 'drink')) ||
+                (x.info.role === 'soup' && x.pairScore >= 12)) &&
+              cur.cal + x.dish.calories <= targetCal * 1.18
+          );
+          if (carbPick) {
+            entries.push({ itemId: carbPick.dish.id, servings: 1, locked: false });
+            usedIds.add(carbPick.dish.id);
+            culinaryScore += carbPick.pairScore;
+          }
+        }
+
+        // Step C: Add 1 fresh veggie, salad, or breakfast fruit side to round out the plate
+        cur = currentTotals();
+        if (entries.length < 4 && cur.cal < targetCal * 0.98) {
+          const freshRoles = meal === 'Breakfast' ? ['fruit', 'drink'] : ['veggie', 'salad', 'soup', 'fruit'];
+          const freshPick = remaining.find(
+            (x) =>
+              !usedIds.has(x.dish.id) &&
+              freshRoles.includes(x.info.role) &&
+              x.pairScore >= 4 &&
+              cur.cal + x.dish.calories <= targetCal * 1.15
+          );
+          if (freshPick) {
+            entries.push({ itemId: freshPick.dish.id, servings: 1, locked: false });
+            usedIds.add(freshPick.dish.id);
+            culinaryScore += freshPick.pairScore;
+          }
+        }
+
+        // Step D: Clean portion tuning (0.5x to 2x) on anchor & carb before ever adding a 4th dish!
+        const servingOptions = [0.5, 1, 1.5, 2];
+        for (let idx = 0; idx < entries.length; idx++) {
+          if (entries[idx].locked) continue;
+          let bestMult = entries[idx].servings;
+          let localBest = evaluateCandidateMeal(entries, culinaryScore);
+
+          for (const mult of servingOptions) {
+            entries[idx].servings = mult;
+            const c = evaluateCandidateMeal(entries, culinaryScore);
+            if (c < localBest) {
+              localBest = c;
+              bestMult = mult;
+            }
+          }
+          entries[idx].servings = bestMult;
+        }
+
+        // Step E: If still noticeably short on calories or protein, add 1 more well-paired side (max 4 items)
+        cur = currentTotals();
+        if (entries.length < 4 && (cur.cal < targetCal * 0.82 || cur.pro < targetPro * 0.8)) {
+          const booster = remaining.find((x) => {
+            if (usedIds.has(x.dish.id) || x.pairScore < 6) return false;
+            if (cur.pro < targetPro * 0.82) return x.dish.protein >= 8;
+            return cur.cal + x.dish.calories <= targetCal * 1.12;
+          });
+          if (booster) {
+            entries.push({ itemId: booster.dish.id, servings: 1, locked: false });
+            usedIds.add(booster.dish.id);
+            culinaryScore += booster.pairScore;
+          }
+        }
+
+        const totalCost = evaluateCandidateMeal(entries, culinaryScore) + (randomize ? Math.random() * 45 : 0);
+        if (totalCost < bestCost) {
+          bestCost = totalCost;
+          bestEntries = entries.map((e) => ({ ...e }));
+        }
+      }
+    }
+
+    return bestEntries;
+  };
+
+  for (const meal of targetMeals) {
+    finalPlan[meal] = buildCohesiveMeal(meal);
+  }
+
+  const mealMeta = {};
+  for (const meal of included) {
+    mealMeta[meal] = describeMealPlate(finalPlan[meal], menuMap, meal);
+  }
+
+  const tipLabel = singleMealOnly
+    ? `Swapped in a fresh cohesive ${singleMealOnly} plate (${mealMeta[singleMealOnly]?.title || singleMealOnly}) while keeping your other meals locked in.`
+    : `Built cohesive Huffman plates (${included
+        .map((m) => mealMeta[m]?.title)
+        .filter(Boolean)
+        .join(' · ')}) tuned to ${goals.calories} kcal and ${goals.protein}g protein.`;
+
+  return {
+    plan: finalPlan,
+    mealMeta,
+    coachTip: tipLabel,
+    source: 'local'
+  };
+}
+
+async function generateAIPlan(filteredMenu, goals, existingPlan = null, singleMealOnly = null) {
   const included = goals.includedMeals?.length ? goals.includedMeals : ['Breakfast', 'Lunch', 'Dinner'];
   const weights = getMealWeights(included);
   const splitDesc = included
     .map((m) => `${m} (~${Math.round((weights[m] || 1 / included.length) * 100)}%)`)
     .join(', ');
+
+  // When regenerating only one meal, treat all other meals as locked
   const lockedSummary = {};
   for (const m of included) {
-    const locked = (existingPlan?.[m] || []).filter((e) => e.locked);
-    if (locked.length > 0) {
-      lockedSummary[m] = locked.map((e) => ({ itemId: e.itemId, servings: e.servings }));
+    if (singleMealOnly && m !== singleMealOnly) {
+      lockedSummary[m] = (existingPlan?.[m] || []).map((e) => ({ itemId: e.itemId, servings: e.servings }));
+    } else {
+      const locked = (existingPlan?.[m] || []).filter((e) => e.locked);
+      if (locked.length > 0) {
+        lockedSummary[m] = locked.map((e) => ({ itemId: e.itemId, servings: e.servings }));
+      }
     }
   }
 
+  // Filter out bare condiments/dressings and annotate every dish with its culinary role & flavor family
   const compactMenu = filteredMenu
-    .filter((d) => included.includes(d.meal))
+    .filter((d) => {
+      if (!included.includes(d.meal)) return false;
+      if (singleMealOnly && d.meal !== singleMealOnly) {
+        return (existingPlan?.[d.meal] || []).some((e) => e.itemId === d.id);
+      }
+      const info = classifyDishCulinary(d);
+      return !info.isCondiment;
+    })
     .slice(0, 140)
-    .map((d) => ({
-      id: d.id,
-      meal: d.meal,
-      station: d.station,
-      name: d.name,
-      serving: d.servingSize,
-      cal: d.calories,
-      p: d.protein,
-      c: d.carbs,
-      f: d.fat
-    }));
+    .map((d) => {
+      const info = classifyDishCulinary(d);
+      return {
+        id: d.id,
+        meal: d.meal,
+        station: d.station,
+        role: info.role,
+        cuisine: info.cuisine,
+        name: d.name,
+        serving: d.servingSize,
+        cal: d.calories,
+        p: d.protein,
+        c: d.carbs,
+        f: d.fat
+      };
+    });
 
-  const prompt = `You are a college sports nutritionist for a Denison University student eating at The Table at Huffman.
-Create an appetizing, realistic daily meal plan using ONLY exact dish IDs from the Huffman menu below.
+  const avoidPreviousHint = singleMealOnly
+    ? `\nUSER REQUEST: Generate a FRESH, DIFFERENT cohesive meal theme for ${singleMealOnly} (avoid repeating these previous ${singleMealOnly} IDs if other good options exist: ${JSON.stringify(
+        (existingPlan?.[singleMealOnly] || []).filter((e) => !e.locked).map((e) => e.itemId)
+      )}), while keeping all other meals exactly as locked above.`
+    : '';
+
+  const prompt = `You are an elite culinary chef and college sports nutritionist for a Denison University student eating at The Table at Huffman.
+Your #1 priority is building REAL, APPETIZING, COHESIVE DINING-HALL TRAYS where every food on the plate genuinely belongs together—while closely hitting their daily macro targets.
 
 DAILY TARGETS:
 - Calories: ${goals.calories} kcal
@@ -1398,18 +1861,20 @@ DAILY TARGETS:
 - Fat: ${goals.fat} g
 - Included meals: ${included.join(', ')}
 - Target calorie/macro split across active meals (MUST total 100% of daily targets): ${splitDesc}
-- Locked dishes that MUST be kept: ${JSON.stringify(lockedSummary)}
-- Personal taste notes / dislikes: ${goals.preferencesNote || 'None'}
+- Locked dishes that MUST be kept unchanged: ${JSON.stringify(lockedSummary)}
+- Personal taste notes / dislikes: ${goals.preferencesNote || 'None'}${avoidPreviousHint}
 
-HUFFMAN MENU:
+HUFFMAN MENU (annotated with station, culinary role, and cuisine):
 ${JSON.stringify(compactMenu)}
 
-RULES:
-1. Only pick exact "id" values from HUFFMAN MENU above, matching each dish to its own meal period.
-2. Pair foods that actually taste good together as cohesive plates.
-3. Use sensible serving multipliers: 0.5, 1, 1.5, or 2.
-4. Return empty arrays for meals not in Included meals.
-5. Include a short 1-2 sentence coachTip explaining how the plan hits their targets.`;
+STRICT CULINARY PAIRING RULES (FOLLOW EVERY ONE):
+1. REAL TRAY STRUCTURE (2 to 4 items per meal):
+   - Breakfast: Commit to ONE coherent theme—either a Savory Grill Plate (e.g., Eggs/Egg Whites + Turkey Sausage + Breakfast Potatoes or Toast + optional Fruit), OR a Sweet Parfait/Oats Bowl (e.g., Greek Yogurt/Cottage Cheese + Oatmeal or Granola + Fruit/Smoothie). Never mix clashing sweet & savory combos (like Cinnamon Granola + Turkey Sausage + Potatoes).
+   - Lunch & Dinner: Pick **1 primary entree/protein** (scale to 1.5x or 2x if more protein is needed—NEVER stack 2–3 competing heavy entrees like Pizza + Beef Stir Fry + Salmon on the same tray!), plus **1 complementary carb/starch** from the SAME cuisine or station (e.g., Stir Fry + Rice, Turkey Meatballs + Pasta Marinara, Grilled Chicken/Salmon + Sweet Potatoes or Rice, Deli Wrap + Soup or Salad), plus **1 fresh veggie/salad/fruit side**.
+2. ZERO CUISINE CLASHES: Never mix incompatible cuisines on the same tray (e.g., no Pasta Marinara with Asian Stir Fry, no Deli Wrap with Jasmine Rice, no Lentil Curry with Cheese Pizza).
+3. RESPECT LOCKED DISHES: If a meal has a locked dish, design the rest of that meal around its flavor profile and cuisine.
+4. VALID IDS & PORTIONS: Only use exact "id" values from HUFFMAN MENU above matching each dish's meal period. Use sensible multipliers: 0.5, 1, 1.5, or 2. Return empty arrays for meals not in Included meals.
+5. NAME EACH PLATE: Give each active meal a short appetizing title (e.g., "Savory Breakfast Grill Plate", "Global Kitchen Beef & Rice Bowl") and a 1-sentence pairingNote explaining why those foods go great together.`;
 
   try {
     const payload = {
@@ -1420,6 +1885,17 @@ RULES:
           type: 'OBJECT',
           properties: {
             coachTip: { type: 'STRING' },
+            mealNotes: {
+              type: 'OBJECT',
+              properties: {
+                BreakfastTitle: { type: 'STRING' },
+                BreakfastReason: { type: 'STRING' },
+                LunchTitle: { type: 'STRING' },
+                LunchReason: { type: 'STRING' },
+                DinnerTitle: { type: 'STRING' },
+                DinnerReason: { type: 'STRING' }
+              }
+            },
             Breakfast: {
               type: 'ARRAY',
               items: {
@@ -1453,9 +1929,13 @@ RULES:
     const rawText = await callGemini(payload);
     const parsed = JSON.parse(rawText);
     const validIds = new Set(filteredMenu.map((d) => d.id));
+    const menuMap = new Map(filteredMenu.map((d) => [d.id, d]));
 
     const cleanMeal = (mealName) => {
       if (!included.includes(mealName)) return [];
+      if (singleMealOnly && mealName !== singleMealOnly) {
+        return [...(existingPlan?.[mealName] || [])];
+      }
       const lockedSet = new Set((existingPlan?.[mealName] || []).filter((e) => e.locked).map((e) => e.itemId));
       const arr = Array.isArray(parsed[mealName]) ? parsed[mealName] : [];
       const cleaned = arr
@@ -1484,12 +1964,24 @@ RULES:
       throw new Error('Empty AI plan');
     }
 
+    const aiNotes = parsed.mealNotes || {};
+    const mealMeta = {};
+    for (const meal of included) {
+      const fallbackMeta = describeMealPlate(plan[meal], menuMap, meal);
+      mealMeta[meal] = {
+        title: aiNotes[`${meal}Title`] || fallbackMeta.title,
+        reason: aiNotes[`${meal}Reason`] || fallbackMeta.reason
+      };
+    }
+
     return {
       plan,
-      coachTip: parsed.coachTip || 'Your AI Huffman meal plan is ready!'
+      mealMeta,
+      coachTip: parsed.coachTip || 'Your chef-paired AI Huffman meal plan is ready!',
+      source: 'ai'
     };
   } catch {
-    return buildLocalPlan(filteredMenu, goals, existingPlan, false);
+    return buildLocalPlan(filteredMenu, goals, existingPlan, Boolean(singleMealOnly), singleMealOnly);
   }
 }
 
@@ -1533,14 +2025,18 @@ export default function App() {
   const [goals, setGoals] = useState(DEFAULT_GOALS);
 
   // Meal Plan
-  const [mealPlan, setMealPlan] = useState(() => {
-    const initial = buildLocalPlan(filterMenuForGoals(STARTER_HUFFMAN_MENU, DEFAULT_GOALS), DEFAULT_GOALS);
-    return initial.plan;
-  });
+  const initialBuild = useMemo(
+    () => buildLocalPlan(filterMenuForGoals(STARTER_HUFFMAN_MENU, DEFAULT_GOALS), DEFAULT_GOALS),
+    []
+  );
+  const [mealPlan, setMealPlan] = useState(initialBuild.plan);
+  const [mealNotes, setMealNotes] = useState(initialBuild.mealMeta || {});
+  const [planSource, setPlanSource] = useState('local'); // 'local' | 'ai'
+  const [regeneratingMeal, setRegeneratingMeal] = useState(null);
   const [coachTip, setCoachTip] = useState(
     isLiveHost
       ? 'Syncing today\'s live menu from The Table at Huffman...'
-      : 'Starter Huffman menu loaded! Hit "Generate AI Plan" or import today\'s live menu in the Import Menu tab.'
+      : initialBuild.coachTip
   );
   const [generating, setGenerating] = useState(false);
 
@@ -1618,6 +2114,8 @@ export default function App() {
             setAutoSyncMessage(`Loaded ${cached.dishes.length} live Huffman dishes for ${dateStr}.`);
             const built = buildLocalPlan(filterMenuForGoals(combined, goalsRef.current), goalsRef.current);
             setMealPlan(built.plan);
+            setMealNotes(built.mealMeta || {});
+            setPlanSource('local');
             setCoachTip(built.coachTip);
             return;
           }
@@ -1665,6 +2163,8 @@ export default function App() {
 
       const built = buildLocalPlan(filterMenuForGoals(combined, goalsRef.current), goalsRef.current);
       setMealPlan(built.plan);
+      setMealNotes(built.mealMeta || {});
+      setPlanSource('local');
       setCoachTip(`Auto-synced ${parsed.length} live Huffman dishes for ${dateStr}. ${built.coachTip}`);
     } catch (err) {
       setAutoSyncStatus('error');
@@ -2143,6 +2643,8 @@ export default function App() {
         await new Promise((r) => setTimeout(r, 15));
         const res = buildLocalPlan(filtered, goals, mealPlan, true);
         setMealPlan(res.plan);
+        setMealNotes(res.mealMeta || {});
+        setPlanSource('local');
         setCoachTip(res.coachTip);
         setGenerating(false);
         return;
@@ -2150,8 +2652,30 @@ export default function App() {
 
       const res = await generateAIPlan(filtered, goals, mealPlan);
       setMealPlan(res.plan);
+      setMealNotes(res.mealMeta || {});
+      setPlanSource(res.source || 'local');
       setCoachTip(res.coachTip);
       setGenerating(false);
+    },
+    [menu, goals, mealPlan]
+  );
+
+  const handleRegenerateSingleMeal = useCallback(
+    async (mealId) => {
+      if (!menu.length) return;
+      setRegeneratingMeal(mealId);
+      const filtered = filterMenuForGoals(menu, goals);
+      if (filtered.length === 0) {
+        setRegeneratingMeal(null);
+        return;
+      }
+
+      const res = await generateAIPlan(filtered, goals, mealPlan, mealId);
+      setMealPlan(res.plan);
+      setMealNotes((prev) => ({ ...prev, ...(res.mealMeta || {}) }));
+      setPlanSource(res.source || 'local');
+      setCoachTip(res.coachTip);
+      setRegeneratingMeal(null);
     },
     [menu, goals, mealPlan]
   );
@@ -2849,9 +3373,20 @@ export default function App() {
                 <div className="w-8 h-8 rounded-xl bg-rose-50 text-[#A6192E] flex items-center justify-center shrink-0">
                   <ChefHat className="w-4 h-4" />
                 </div>
-                <div className="text-xs sm:text-sm text-stone-700 leading-relaxed">
-                  <span className="font-bold text-stone-900">Nutritionist Note: </span>
-                  {coachTip}
+                <div className="text-xs sm:text-sm text-stone-700 leading-relaxed flex-1">
+                  <div className="flex items-center gap-2 flex-wrap mb-0.5">
+                    <span className="font-bold text-stone-900">Nutritionist & Chef Note</span>
+                    <span
+                      className={`text-[10px] font-extrabold px-2 py-0.5 rounded-full ${
+                        planSource === 'ai'
+                          ? 'bg-rose-50 text-[#A6192E]'
+                          : 'bg-emerald-50 text-emerald-700'
+                      }`}
+                    >
+                      {planSource === 'ai' ? 'AI Chef Paired' : 'Smart Culinary Pairing'}
+                    </span>
+                  </div>
+                  <p>{coachTip}</p>
                 </div>
               </div>
             )}
@@ -2860,6 +3395,8 @@ export default function App() {
             <div className="space-y-4">
               {MEAL_PERIODS.filter((m) => activeMeals.includes(m.id)).map((mealMeta) => {
                 const entries = mealPlan[mealMeta.id] || [];
+                const plateNote = mealNotes[mealMeta.id];
+                const isRerolling = regeneratingMeal === mealMeta.id;
                 const sub = entries.reduce(
                   (acc, e) => {
                     const d = menuById[e.itemId];
@@ -2879,24 +3416,46 @@ export default function App() {
                     key={mealMeta.id}
                     className="bg-white rounded-2xl border border-stone-200 shadow-sm overflow-hidden"
                   >
-                    <div className="px-4 py-3.5 bg-stone-50/90 border-b border-stone-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                      <div>
-                        <h2 className="text-base font-extrabold text-stone-900">{mealMeta.id}</h2>
-                        <p className="text-xs text-stone-500">The Table at Huffman · {mealMeta.hours}</p>
-                      </div>
-                      <div className="flex items-center gap-2 text-xs font-bold flex-wrap">
-                        <span className="px-2.5 py-1 rounded-lg bg-white border border-stone-200 text-stone-800">
-                          {Math.round(sub.cal)} kcal
-                        </span>
-                        <span className="px-2.5 py-1 rounded-lg bg-emerald-50 text-emerald-700">
-                          {Math.round(sub.p)}g P
-                        </span>
-                        <span className="px-2.5 py-1 rounded-lg bg-amber-50 text-amber-700">
-                          {Math.round(sub.c)}g C
-                        </span>
-                        <span className="px-2.5 py-1 rounded-lg bg-blue-50 text-blue-700">
-                          {Math.round(sub.f)}g F
-                        </span>
+                    <div className="px-4 py-3.5 bg-stone-50/90 border-b border-stone-200 space-y-2">
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                        <div>
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <h2 className="text-base font-extrabold text-stone-900">{mealMeta.id}</h2>
+                            {plateNote?.title && (
+                              <span className="inline-flex items-center gap-1 text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-rose-50 text-[#A6192E] border border-rose-200/70">
+                                <ChefHat className="w-3 h-3" />
+                                {plateNote.title}
+                              </span>
+                            )}
+                          </div>
+                          <p className="text-xs text-stone-500 mt-0.5">
+                            The Table at Huffman · {mealMeta.hours}
+                            {plateNote?.reason ? ` — ${plateNote.reason}` : ''}
+                          </p>
+                        </div>
+                        <div className="flex items-center gap-2 text-xs font-bold flex-wrap">
+                          <span className="px-2.5 py-1 rounded-lg bg-white border border-stone-200 text-stone-800">
+                            {Math.round(sub.cal)} kcal
+                          </span>
+                          <span className="px-2.5 py-1 rounded-lg bg-emerald-50 text-emerald-700">
+                            {Math.round(sub.p)}g P
+                          </span>
+                          <span className="px-2.5 py-1 rounded-lg bg-amber-50 text-amber-700">
+                            {Math.round(sub.c)}g C
+                          </span>
+                          <span className="px-2.5 py-1 rounded-lg bg-blue-50 text-blue-700">
+                            {Math.round(sub.f)}g F
+                          </span>
+                          <button
+                            onClick={() => handleRegenerateSingleMeal(mealMeta.id)}
+                            disabled={generating || Boolean(regeneratingMeal)}
+                            title={`Generate a new cohesive ${mealMeta.id} pairing`}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-stone-300 bg-white hover:bg-stone-100 text-stone-700 transition cursor-pointer disabled:opacity-50"
+                          >
+                            <RefreshCw className={`w-3 h-3 ${isRerolling ? 'animate-spin' : ''}`} />
+                            <span>{isRerolling ? 'Pairing...' : 'New Pairing'}</span>
+                          </button>
+                        </div>
                       </div>
                     </div>
 
